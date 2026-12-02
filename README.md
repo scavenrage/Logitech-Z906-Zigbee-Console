@@ -156,7 +156,7 @@ Every change made with the remote is reported to Home Assistant.
 
 ## Zigbee endpoints (ZHA)
 
-Manufacturer `Handmade!`, model `Z906 Console`, router. Joins a network on any channel (11–26).
+Manufacturer `Scavenrage`, model `Z906 Console`, router. Joins a network on any channel (11–26).
 
 ![Home Assistant device page](HA.png)
 
