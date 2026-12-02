@@ -3,7 +3,7 @@
 A replacement for the original Logitech Z906 control console, built on an **ESP32-H2**.
 It talks to the Z906 amplifier over the console DB-15 serial line and exposes the whole
 system to **Home Assistant (ZHA)** over Zigbee. It also keeps the original IR remote
-working (volume and mute) and shows status, input and volume on a WS2812B LED bar.
+working (all its keys) and shows status, input and volume on a WS2812B LED bar.
 
 | Front | Rear | Inside |
 |---|---|---|
@@ -16,7 +16,7 @@ working (volume and mute) and shows status, input and volume on a WS2812B LED ba
   (also after a power loss of the console).
 - **Main volume** (0–43), **input** (1–6), **rear / centre / subwoofer levels** (0–43).
 - **3D effect** switch for input 3 (optical), stored in flash.
-- **IR remote** (original Z906 remote, NEC): Vol+, Vol− (single press and hold) and Mute.
+- **IR remote** (original Z906 remote, NEC): all keys work — see [IR remote](#ir-remote).
   Frames from other remotes (e.g. a TV remote) are ignored.
 - **LED bar**: 13 × WS2812B-2020 — console status, selected input, 11-LED volume bar.
 - **State restored after power loss**: input, levels and 3D setting are saved in NVS and
@@ -128,6 +128,31 @@ Values and references are from `hardware/Schematic.png`.
 **LED3–LED13 — volume bar** (amber): 11 LEDs with 4 brightness steps each, i.e. 44 steps for
 volume 0–43. A LED is fully lit when the volume reaches its last step, partially lit in between.
 The bar is off when the amplifier is in standby (and at volume 0, e.g. when muted).
+
+While a level is selected with the **Level** key, the bar shows that level instead of the volume,
+in a different colour, and LED2 blinks:
+
+| Bar colour | Shows |
+|---|---|
+| Amber | Main volume (normal) |
+| Purple | Subwoofer level |
+| Light blue | Rear level |
+| White | Centre level |
+
+## IR remote
+
+Original Z906 remote (NEC, address `0xA002`). Codes verified on the device log.
+
+| Key | Code | Action |
+|---|---|---|
+| Power | `0x80` | Amplifier on/off (works also in standby) |
+| Input | `0x08` | Next input (1 → 2 → … → 6 → 1) |
+| Mute | `0xEA` | Mute / unmute (as the original console: volume to 0 and back) |
+| Vol+ / Vol− | `0xAA` / `0x6A` | Volume, or the level selected with Level (single press and hold) |
+| Level | `0x0A` | Select what Vol+/Vol− adjust: volume → subwoofer → rear → centre → volume. Back to volume after 5 s without keys |
+| Effect | `0x0E` | 3D effect on/off for input 3 (same as the 3D switch in Home Assistant) |
+
+Every change made with the remote is reported to Home Assistant.
 
 ## Zigbee endpoints (ZHA)
 
@@ -253,7 +278,9 @@ Factory reset (leave the Zigbee network): hold the button on GPIO9 for 5 seconds
 ## Version history
 
 - **v3** — esp-zigbee-lib 2.0.5 (no ZBOSS), ESP-IDF 5.5.6, serialized amplifier writes with
-  checksum check, rear/centre/subwoofer levels, 3D switch, state saved in NVS.
+  checksum check, rear/centre/subwoofer levels, 3D switch, state saved in NVS. Later updates
+  (same version): join on any Zigbee channel; all remote keys (Power, Input, Effect, Level with
+  coloured level bar); no more spurious "Opening" sensors in ZHA (On/Off client role removed).
 - **v2.0** — first version for this PCB (console replacement, IR, LED bar).
 
 ## Credits

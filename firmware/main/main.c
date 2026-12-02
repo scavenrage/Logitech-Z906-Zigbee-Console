@@ -79,6 +79,11 @@
 #define NEC_CMD_VOL_UP    0xAAu
 #define NEC_CMD_VOL_DN    0x6Au  /* OBC=106: byte reale sul filo NEC (HEX=A9 è in altro formato) */
 #define NEC_CMD_MUTE      0xEAu  /* OBC=234, verificato nel log: IR: addr=0xA002 cmd=0xEA */
+#define NEC_CMD_POWER     0x80u  /* OBC=128, verificato nel log */
+#define NEC_CMD_INPUT     0x08u  /* OBC=8,   verificato nel log */
+#define NEC_CMD_LEVEL     0x0Au  /* OBC=10,  verificato nel log */
+#define NEC_CMD_EFFECT    0x0Eu  /* OBC=14,  verificato nel log */
+#define LEVEL_SEL_TIMEOUT_MS 5000 /* senza tasti, Vol+/Vol- tornano al volume principale */
 #define IR_REPEAT_MS      180         /* intervallo minimo tra step da hold */
 #define IR_REPEAT_WINDOW_MS 200       /* repeat valido solo entro questo tempo dal frame/repeat Z906 precedente (periodo NEC 108 ms) */
 
@@ -797,6 +802,25 @@ static bool IRAM_ATTR ir_rx_done_cb(rmt_channel_handle_t ch,
     return woken == pdTRUE;
 }
 
+/* ── Tasto Level (come la console originale, manuale Logitech: "Level select") ──
+ * Ogni pressione sceglie cosa regolano Vol+/Vol-: volume → subwoofer → posteriori →
+ * centrale → volume. Dopo LEVEL_SEL_TIMEOUT_MS senza tasti si torna al volume.
+ * s_level_sel: 0 = volume, altrimenti indice in s_levels[] + 1. */
+static const int8_t s_level_cycle[4] = { -1, 2, 0, 1 };   /* volume, sub, rear, centre */
+static volatile uint8_t    s_level_sel      = 0;           /* posizione in s_level_cycle */
+static volatile TickType_t s_level_sel_tick = 0;
+
+/* Indice in s_levels[] del livello selezionato, -1 se volume (o selezione scaduta) */
+static int level_sel_index(void)
+{
+    if (s_level_sel == 0) return -1;
+    if ((xTaskGetTickCount() - s_level_sel_tick) >= pdMS_TO_TICKS(LEVEL_SEL_TIMEOUT_MS)) {
+        s_level_sel = 0;
+        return -1;
+    }
+    return s_level_cycle[s_level_sel];
+}
+
 static void task_ir(void *pv)
 {
     rmt_rx_done_event_data_t rx_data;
@@ -858,6 +882,20 @@ static void task_ir(void *pv)
             continue;
         }
 
+        /* Power: unico tasto valido anche ad amp spento. Stesso percorso dello switch
+         * Power di HA (s_zb_pwr_pending → task_zb_cmd), solo su frame completo. */
+        if (frame.type == NEC_CMD && frame.cmd == NEC_CMD_POWER) {
+            if (s_poweron_busy) continue;               /* accensione già in corso */
+            bool on = !(s_amp_actual_on || s_zb_power);
+            s_zb_power       = on;
+            s_zb_pwr_pending = on ? 1 : 0;
+            s_zb_attr_dirty  = true;
+            s_level_sel      = 0;
+            xSemaphoreGive(s_zb_cmd_sem);
+            ESP_LOGI(TAG, "IR: power %s", on ? "ON" : "OFF");
+            continue;
+        }
+
         if (!s_amp_actual_on) continue;
 
         /* Mute: solo su frame completo (i repeat sono già esclusi: last_vol_cmd = 0) */
@@ -868,10 +906,59 @@ static void task_ir(void *pv)
             continue;
         }
 
+        /* Input: ingresso successivo (1→…→6→1), stesso percorso del cambio da HA */
+        if (frame.type == NEC_CMD && frame.cmd == NEC_CMD_INPUT) {
+            int8_t pend = s_zb_inp_pending;
+            uint8_t cur = (pend >= 0) ? (uint8_t)pend : s_amp_status[7];
+            uint8_t nxt = (uint8_t)((cur < 5) ? cur + 1 : 0);
+            s_input_present_value = (float)(nxt + 1);
+            s_zb_inp_pending      = (int8_t)nxt;
+            xSemaphoreGive(s_zb_cmd_sem);
+            ESP_LOGI(TAG, "IR: input → %d", nxt + 1);
+            continue;
+        }
+
+        /* Effect: accende/spegne il 3D dell'ingresso 3, come lo switch 3D di HA */
+        if (frame.type == NEC_CMD && frame.cmd == NEC_CMD_EFFECT) {
+            int8_t pend = s_zb_fx3d_pending;
+            bool cur = (pend >= 0) ? (pend != 0) : s_fx3d_on;
+            s_zb_fx3d_pending = cur ? 0 : 1;
+            xSemaphoreGive(s_zb_cmd_sem);
+            ESP_LOGI(TAG, "IR: effect → 3D %s", cur ? "OFF" : "ON");
+            continue;
+        }
+
+        /* Level: sceglie cosa regolano Vol+/Vol- */
+        if (frame.type == NEC_CMD && frame.cmd == NEC_CMD_LEVEL) {
+            uint8_t sel = (level_sel_index() < 0) ? 0 : s_level_sel;   /* azzera se scaduta */
+            s_level_sel      = (uint8_t)((sel + 1) % 4);
+            s_level_sel_tick = now;
+            int li = s_level_cycle[s_level_sel];
+            ESP_LOGI(TAG, "IR: level → %s", li < 0 ? "volume" : s_levels[li].name);
+            continue;
+        }
+
         if (frame.cmd != NEC_CMD_VOL_UP && frame.cmd != NEC_CMD_VOL_DN) continue;
 
         last_vol_tick = now;
         int delta = (frame.cmd == NEC_CMD_VOL_UP) ? +1 : -1;
+
+        int li = level_sel_index();
+        if (li >= 0) {
+            /* Regola il livello selezionato (stesso percorso degli slider di HA) */
+            s_level_sel_tick = now;
+            int8_t pend = s_zb_level_pending[li];
+            int v = (pend >= 0) ? pend : (int)(s_level_present[li] + 0.5f);
+            v += delta;
+            if (v < 0) v = 0;
+            if (v > s_levels[li].max) v = s_levels[li].max;
+            s_level_present[li]    = (float)v;
+            s_zb_level_pending[li] = (int8_t)v;
+            xSemaphoreGive(s_zb_cmd_sem);
+            ESP_LOGI(TAG, "IR: %s → %d", s_levels[li].name, v);
+            continue;
+        }
+
         s_ir_vol_delta += delta;
         xSemaphoreGive(s_zb_cmd_sem);
         ESP_LOGI(TAG, "IR: vol%s", delta > 0 ? "+" : "-");
@@ -931,16 +1018,30 @@ static void task_led(void *pv)
         }
         led_set(LED_STATUS, sr, sg, sb);
 
+        /* Livello selezionato col tasto Level (-1 = volume principale) */
+        int lsel = s_amp_actual_on ? level_sel_index() : -1;
+
         /* ── LED[1]: input selezionato ───────────────────────────── */
         {
             int inp = s_amp_actual_on ? (int)(s_input_present_value + 0.5f) : 0;
             if (inp < 0 || inp > 6) inp = 0;
+            /* Durante la regolazione di un livello lampeggia (250 ms acceso / 250 ms spento) */
+            if (lsel >= 0 && (tick % 10u) >= 5u) inp = 0;
             led_set(LED_INPUT, s_inp_col[inp][0], s_inp_col[inp][1], s_inp_col[inp][2]);
         }
 
-        /* ── LED[2-12]: barra volume ─────────────────────────────── */
+        /* ── LED[2-12]: barra volume (o livello selezionato) ─────── */
         {
             int vol = s_amp_actual_on ? (int)(s_vol_present_value + 0.5f) : 0;
+            /* Colore della barra: ambra = volume, viola = subwoofer,
+             * azzurro = posteriori, bianco = centrale. Componenti in 1/4 di bri. */
+            uint8_t cr = 4, cg = 1, cb = 0;   /* ambra, come prima: R=bri, G=bri/3 (circa) */
+            if (lsel >= 0) {
+                vol = (int)(s_level_present[lsel] + 0.5f);
+                if      (lsel == 2) { cr = 3; cg = 0; cb = 4; }   /* subwoofer: viola    */
+                else if (lsel == 0) { cr = 0; cg = 2; cb = 4; }   /* posteriori: azzurro */
+                else                { cr = 3; cg = 3; cb = 3; }   /* centrale: bianco    */
+            }
             if (vol < 0) vol = 0;
             if (vol > 43) vol = 43;
 
@@ -955,7 +1056,11 @@ static void task_led(void *pv)
                     int step = vol - threshold_partial; /* 1..4 */
                     bri = s_vol_bri[step - 1];
                 }
-                led_set(LED_VOL_BASE + i, bri, bri / 3u, 0);
+                if (lsel < 0)
+                    led_set(LED_VOL_BASE + i, bri, bri / 3u, 0);   /* ambra, invariato */
+                else
+                    led_set(LED_VOL_BASE + i, (uint8_t)(bri * cr / 4u),
+                            (uint8_t)(bri * cg / 4u), (uint8_t)(bri * cb / 4u));
             }
         }
 
@@ -1262,10 +1367,9 @@ static void add_power_endpoint(esp_zb_ep_list_t *ep_list)
         ESP_ZB_ZCL_ATTR_ON_OFF_START_UP_ON_OFF, &startup_on_off);
     esp_zb_cluster_list_add_on_off_cluster(cl, on_off_attrs,
         ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    /* CLIENT role: come per gli Analog Output, perché report_attr_cmd_req con
-       direction=TO_CLI non vada in assert (esp-idf#15962) */
-    esp_zb_cluster_list_add_on_off_cluster(cl, esp_zb_on_off_cluster_create(&oo),
-        ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
+    /* Niente ruolo CLIENT On/Off: con esp-zigbee-lib 2.x i report TO_CLI funzionano
+     * senza (verificato su ZB2), e ZHA per ogni On/Off client crea un sensore
+     * "Opening" inutile. */
 
 #if ZB_OTA_ENABLED
     esp_zb_cluster_list_add_ota_cluster(cl, ota_cluster_create(),
@@ -1383,9 +1487,7 @@ static void add_fx3d_endpoint(esp_zb_ep_list_t *ep_list)
     esp_zb_on_off_cluster_cfg_t oo = { .on_off = s_fx3d_on };
     esp_zb_cluster_list_add_on_off_cluster(cl, esp_zb_on_off_cluster_create(&oo),
         ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    /* CLIENT role: report_attr_cmd_req con direction=TO_CLI (esp-idf#15962) */
-    esp_zb_cluster_list_add_on_off_cluster(cl, esp_zb_on_off_cluster_create(&oo),
-        ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
+    /* Niente ruolo CLIENT On/Off (vedi endpoint power): evita il sensore "Opening" in ZHA */
 
     esp_zb_endpoint_config_t epcfg = {
         .endpoint = EP_FX3D, .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID,
