@@ -5,6 +5,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         driver
+        esp_timer
         nvs_flash
         app_update
         espressif__esp-zigbee-lib

@@ -13,8 +13,8 @@
 
 #define OTA_MAX_DATA_SIZE       223
 
-#define OTA_FILE_VERSION        0x03000000   /* v3: esp-zigbee-lib 2.x, senza ZBOSS */
-#define OTA_SW_BUILD_ID         "\x02""v3"
+#define OTA_FILE_VERSION        0x03010000   /* v3.1: report espliciti dei soli stati cambiati, uptime */
+#define OTA_SW_BUILD_ID         "\x04""v3.1"
 
 /* OTA via Zigbee: disattivato con esp-zigbee-lib 2.x. Nel livello di compatibilità
  * 1.x della 2.0.5 il cluster OTA non è supportato (esp_zb_ota_cluster_create -> NULL,

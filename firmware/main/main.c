@@ -1,5 +1,5 @@
 /*
- * main.c — Z906 Console Zigbee (ESP32-H2) — v3 (esp-zigbee-lib 2.x)
+ * main.c — Z906 Console Zigbee (ESP32-H2) — v3.1 (esp-zigbee-lib 2.x)
  *
  * Console alternativa per Logitech Z906, senza console fisica originale.
  * L'ESP32-H2 simula il comportamento della console verso l'amplificatore.
@@ -44,6 +44,7 @@
 #include "driver/rmt_rx.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "esp_timer.h"
 #include "esp_zigbee_core.h"
 #include "esp_zigbee_cluster.h"
 #include "ha/esp_zigbee_ha_standard.h"
@@ -1333,6 +1334,28 @@ static bool s_reporting_ready       = false;
 #define COORDINATOR_PING_TICK_MS    60000
 #define COORDINATOR_PING_TIMEOUT_MS 40000
 
+/* Cluster diagnostico (sola lettura, nessun report): 0x0000 = secondi dall'avvio */
+#define DIAG_CLUSTER_ID     0xFF11
+#define DIAG_ATTR_UPTIME_S  0x0000
+
+static uint32_t uptime_s(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000000);   /* 64 bit: nessun azzeramento a 49,7 giorni */
+}
+
+/* Ultimo valore inviato a HA per ogni endpoint (ognuno ha un solo stato, EP 1..7).
+ * Usati solo dal task Zigbee. s_rep_valid = false → il valore va inviato comunque. */
+#define REP_EP_MAX 7
+static float s_rep_last[REP_EP_MAX + 1];
+static bool  s_rep_valid[REP_EP_MAX + 1];
+
+/* HA ha scritto su questo endpoint: quello che mostra può non coincidere più con
+ * l'ultimo report (es. accensione fallita → ritorno a OFF), quindi va reinviato. */
+static void report_invalidate(uint8_t ep)
+{
+    if (ep <= REP_EP_MAX) s_rep_valid[ep] = false;
+}
+
 static void coordinator_ping_timeout_cb(uint8_t param);
 static void zb_attr_sync_cb(uint8_t param);
 
@@ -1368,8 +1391,18 @@ static void add_power_endpoint(esp_zb_ep_list_t *ep_list)
     esp_zb_cluster_list_add_on_off_cluster(cl, on_off_attrs,
         ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     /* Niente ruolo CLIENT On/Off: con esp-zigbee-lib 2.x i report TO_CLI funzionano
-     * senza (verificato su ZB2), e ZHA per ogni On/Off client crea un sensore
+     * senza (verificato), e ZHA per ogni On/Off client crea un sensore
      * "Opening" inutile. */
+
+    static uint32_t uptime_val = 0;
+    esp_zb_attribute_list_t *diag = esp_zb_zcl_attr_list_create(DIAG_CLUSTER_ID);
+    if (diag) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_zb_custom_cluster_add_custom_attr(diag,
+            DIAG_ATTR_UPTIME_S, ESP_ZB_ZCL_ATTR_TYPE_U32,
+            ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY, &uptime_val));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_zb_cluster_list_add_custom_cluster(cl, diag,
+            ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
+    }
 
 #if ZB_OTA_ENABLED
     esp_zb_cluster_list_add_ota_cluster(cl, ota_cluster_create(),
@@ -1562,6 +1595,7 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t cb_id,
     case ESP_ZB_CORE_SET_ATTR_VALUE_CB_ID: {
         const esp_zb_zcl_set_attr_value_message_t *m = msg;
         if (!m || m->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) return ESP_OK;
+        report_invalidate(m->info.dst_endpoint);
         if (m->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF)
             return handle_on_off(m);
         if (m->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT)
@@ -1621,7 +1655,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
                      esp_zb_get_short_address());
             s_ping_tick = COORDINATOR_PING_TICKS - 1;
             /* 2.x: una nuova schedulazione dello stesso callback crea una seconda catena
-             * (visto su ZB2): cancella prima quella eventualmente attiva */
+             * (visto nelle prove): cancella prima quella eventualmente attiva */
             esp_zb_scheduler_alarm_cancel(coordinator_ping_cb, 0);
             esp_zb_scheduler_alarm(coordinator_ping_cb, 0, 1000);
         } else {
@@ -1647,59 +1681,86 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
     }
 }
 
-static void zb_push_state(void)
+/* Report esplicito di un attributo al coordinator (0x0000, endpoint 1 = ZHA).
+ * Solo dal contesto Zigbee (allarmi o callback dello stack): niente lock.
+ * I report automatici non bastano: in esp-zigbee-lib 2.0.5 il loro timer non parte
+ * più dopo 2^31 ms di uptime (24,8 giorni). Questo comando non usa quel timer. */
+static esp_err_t report_attr_to_coordinator(uint8_t ep, uint16_t cluster, uint16_t attr)
 {
+    esp_zb_zcl_report_attr_cmd_t cmd = {0};
+    cmd.zcl_basic_cmd.dst_addr_u.addr_short = 0x0000;
+    cmd.zcl_basic_cmd.dst_endpoint = 1;
+    cmd.zcl_basic_cmd.src_endpoint = ep;
+    cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    cmd.clusterID    = cluster;
+    cmd.direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
+    cmd.manuf_code   = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC;
+    cmd.attributeID  = attr;
+    esp_err_t err = esp_zb_zcl_report_attr_cmd_req(&cmd);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "EP%d: report cluster 0x%04x attr 0x%04x fallito: %s",
+                 ep, cluster, attr, esp_err_to_name(err));
+    return err;
+}
+
+/* Invia lo stato di un endpoint se è cambiato dall'ultimo report, o sempre con full.
+ * Se l'invio fallisce resta da inviare: riprova al prossimo zb_push_state. */
+static void report_state(uint8_t ep, uint16_t cluster, uint16_t attr, float val, bool full)
+{
+    if (!full && s_rep_valid[ep] && s_rep_last[ep] == val) return;
+    s_rep_valid[ep] = (report_attr_to_coordinator(ep, cluster, attr) == ESP_OK);
+    s_rep_last[ep]  = val;
+}
+
+/* full = true: reinvia tutti gli stati (dopo ogni ping riuscito, ogni 5 minuti);
+ * full = false: solo quelli cambiati. */
+static void zb_push_state(bool full)
+{
+    /* Copie locali: attributo e report devono usare lo stesso valore anche se un altro
+     * task lo cambia nel frattempo */
     uint8_t on_val = s_amp_actual_on ? 0x01 : 0x00;   /* ZCL Boolean: 0x00/0x01 (0xFF = invalido) */
+    uint8_t fx_val = s_fx3d_on ? 0x01 : 0x00;
+    float   vol    = s_vol_present_value;
+    float   input  = s_input_present_value;
+    float   level[LEVEL_COUNT];
+    for (int i = 0; i < LEVEL_COUNT; i++) level[i] = s_level_present[i];
+
     esp_zb_zcl_set_attribute_val(EP_POWER,
         ESP_ZB_ZCL_CLUSTER_ID_ON_OFF, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
         ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, &on_val, false);
     esp_zb_zcl_set_attribute_val(EP_VOLUME,
         ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-        ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &s_vol_present_value, false);
+        ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &vol, false);
     esp_zb_zcl_set_attribute_val(EP_INPUT,
         ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-        ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &s_input_present_value, false);
+        ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &input, false);
     for (int i = 0; i < LEVEL_COUNT; i++)
         esp_zb_zcl_set_attribute_val(s_levels[i].ep,
             ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-            ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &s_level_present[i], false);
-    uint8_t fx_val = s_fx3d_on ? 0x01 : 0x00;
+            ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &level[i], false);
     esp_zb_zcl_set_attribute_val(EP_FX3D,
         ESP_ZB_ZCL_CLUSTER_ID_ON_OFF, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
         ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, &fx_val, false);
 
-    if (s_reporting_ready) {
-        esp_zb_zcl_report_attr_cmd_t rep = {0};
-        rep.address_mode                        = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-        rep.zcl_basic_cmd.dst_addr_u.addr_short = 0x0000;
-        rep.zcl_basic_cmd.dst_endpoint          = 1;
-        rep.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT;
-        rep.attributeID  = ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID;
-        rep.direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
-        rep.zcl_basic_cmd.src_endpoint = EP_VOLUME;
-        esp_zb_zcl_report_attr_cmd_req(&rep);
-        rep.zcl_basic_cmd.src_endpoint = EP_INPUT;
-        esp_zb_zcl_report_attr_cmd_req(&rep);
-        for (int i = 0; i < LEVEL_COUNT; i++) {
-            rep.zcl_basic_cmd.src_endpoint = s_levels[i].ep;
-            esp_zb_zcl_report_attr_cmd_req(&rep);
-        }
+    if (!s_reporting_ready) return;
 
-        /* Stato acceso/spento: report esplicito, così HA si allinea anche dopo un
-         * riavvio della console (il valore locale non cambia → nessun report automatico) */
-        rep.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
-        rep.attributeID  = ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID;
-        rep.zcl_basic_cmd.src_endpoint = EP_POWER;
-        esp_zb_zcl_report_attr_cmd_req(&rep);
-        rep.zcl_basic_cmd.src_endpoint = EP_FX3D;
-        esp_zb_zcl_report_attr_cmd_req(&rep);
-    }
+    const uint16_t ao = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT;
+    const uint16_t pv = ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID;
+    report_state(EP_VOLUME, ao, pv, vol, full);
+    report_state(EP_INPUT,  ao, pv, input, full);
+    for (int i = 0; i < LEVEL_COUNT; i++)
+        report_state(s_levels[i].ep, ao, pv, level[i], full);
+    report_state(EP_POWER, ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,
+                 ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, on_val, full);
+    report_state(EP_FX3D, ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,
+                 ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, fx_val, full);
 }
 
 static void reporting_ready_cb(uint8_t param)
 {
     (void)param;
     s_reporting_ready = true;
+    for (int ep = 0; ep <= REP_EP_MAX; ep++) s_rep_valid[ep] = false;   /* (ri)connesso: reinvia tutto */
     /* Il primo zb_push_state (alla conferma del coordinator) arriva prima di questo
      * momento e quindi non invia report: forza un nuovo invio entro 2 s. */
     s_zb_attr_dirty = true;
@@ -1782,7 +1843,7 @@ static void coordinator_ping_result(esp_zb_zdp_status_t zdo_status,
             esp_zb_ota_upgrade_client_query_image_req(0x0000, 1);
 #endif
         }
-        zb_push_state();
+        zb_push_state(true);
         esp_zb_scheduler_alarm(coordinator_ping_cb, 0, COORDINATOR_PING_TICK_MS);
     } else {
         ESP_LOGW(TAG, "ZB coordinator irraggiungibile (0x%02x)", zdo_status);
@@ -1823,8 +1884,11 @@ static void zb_attr_sync_cb(uint8_t param)
     (void)param;
     if (s_zb_attr_dirty && zigbee_ready) {
         s_zb_attr_dirty = false;
-        zb_push_state();
+        zb_push_state(false);
     }
+    uint32_t up = uptime_s();
+    esp_zb_zcl_set_attribute_val(EP_POWER, DIAG_CLUSTER_ID, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+                                 DIAG_ATTR_UPTIME_S, &up, false);
     esp_zb_scheduler_alarm(zb_attr_sync_cb, 0, 2000);
 }
 
@@ -1847,7 +1911,7 @@ static void esp_zb_task(void *pv)
     ESP_ERROR_CHECK(esp_zb_start(false));
 
     /* Il ping al coordinator parte solo dopo l'ingresso in rete (STEERING ok):
-     * avviarlo anche qui creava due catene di allarmi in 2.x (visto su ZB2) */
+     * avviarlo anche qui creava due catene di allarmi in 2.x (visto nelle prove) */
     esp_zb_scheduler_alarm(zb_attr_sync_cb, 0, 2000);
 
     esp_zb_stack_main_loop();
@@ -1858,7 +1922,7 @@ static void esp_zb_task(void *pv)
 #define FACTORY_RESET_HOLD_S 5
 
 /* Migrazione una tantum dei dati Zigbee 1.x (zb_storage, ZBOSS) → 2.x (nvs, namespace
- * "zigbee"), come in ESP32-H2-Custom-Zigbee 5.5-ZB2 (provata: il modulo rientra in rete da
+ * "zigbee") (provata: il modulo rientra in rete da
  * solo) e nell'esempio Espressif examples/nvram_migration. Dopo nvs_flash_init, prima
  * dell'avvio dello stack. Il marcatore "zb2_mig/done" evita di ripeterla; un solo
  * tentativo, riuscito o no, senza bloccare l'avvio. */
@@ -1903,7 +1967,7 @@ static void factory_reset_task(void *pv)
         if (!held) { ESP_LOGI(TAG, "GPIO9 rilasciato — annullato"); continue; }
         ESP_LOGW(TAG, "*** FACTORY RESET ZIGBEE ***");
         /* esp-zigbee-lib 2.x salva le credenziali nella partizione "nvs", namespace
-         * "zigbee" (verificato sul modulo ZB2): va cancellato quello. zb_storage/zb_fct
+         * "zigbee" (verificato): va cancellato quello. zb_storage/zb_fct
          * (dati 1.x) vengono cancellati come prima. */
         nvs_handle_t zh;
         if (nvs_open("zigbee", NVS_READWRITE, &zh) == ESP_OK) {
@@ -1999,7 +2063,7 @@ void app_main(void)
     gpio_set_direction(GPIO_AMP_TX, GPIO_MODE_OUTPUT);
     gpio_set_level(GPIO_AMP_TX, 1);
     vTaskDelay(pdMS_TO_TICKS(2000));
-    ESP_LOGI(TAG, "Z906 Console v3 avviato");
+    ESP_LOGI(TAG, "Z906 Console v3.1 avviato");
 
     /* UART1 → amp (57600 8O1) */
     const uart_config_t uart_cfg = {

@@ -30,7 +30,7 @@ working (all its keys) and shows status, input and volume on a WS2812B LED bar.
 |---|---|
 | `firmware/` | ESP-IDF project (ESP32-H2) |
 | `firmware/main/` | `main.c` (amplifier protocol, IR, LEDs, Zigbee), `ota.c/.h` (version, rollback) |
-| `binaries/` | Ready-to-flash firmware v3 (see [Flashing without ESP-IDF](#flashing-without-esp-idf)) |
+| `binaries/` | Ready-to-flash firmware v3.1 (see [Flashing without ESP-IDF](#flashing-without-esp-idf)) |
 | `hardware/` | EasyEDA Pro schematic and PCB (`.epro2`), schematic image, photos |
 | `hardware/Enclosure/` | 3D-printable enclosure: `z906.stl` (ready to slice) and `Z906.skp` (original SketchUp model) |
 
@@ -171,6 +171,7 @@ Manufacturer `Scavenrage`, model `Z906 Console`, router. Joins a network on any 
 | 7 | On/Off | 3D effect | Input 3 only, saved in NVS |
 
 The firmware version is in the Basic cluster, attribute `sw_build_id` (0x4000).
+Uptime in seconds: endpoint 1, cluster 0xFF11, attribute 0x0000 (read only).
 
 ## Amplifier protocol — what matters
 
@@ -210,13 +211,13 @@ available in the esp-zigbee-lib 2.0.5 compatibility layer.
 
 ## Flashing without ESP-IDF
 
-The `binaries/` folder contains firmware **v3** (ESP-IDF 5.5.6, esp-zigbee-lib 2.0.5), flashed
+The `binaries/` folder contains firmware **v3.1** (ESP-IDF 5.5.6, esp-zigbee-lib 2.0.5), flashed
 through the console's own USB connector (ESP32-H2 native USB, no USB-serial adapter needed).
 Checksums are in `binaries/SHA256SUMS.txt`.
 
 | File | Offset | Use |
 |---|---|---|
-| `z906-console-v3-full.bin` | `0x0` | **First installation**: bootloader + partition table + app in one file |
+| `z906-console-v3.1-full.bin` | `0x0` | **First installation**: bootloader + partition table + app in one file |
 | `bootloader.bin` | `0x0` | Separate parts (same content as the full image) |
 | `partition-table.bin` | `0x8000` | |
 | `ota_data_initial.bin` | `0x10000` | |
@@ -230,7 +231,7 @@ Checksums are in `binaries/SHA256SUMS.txt`.
 
 1. Open [ESP Tool (esptool-js)](https://espressif.github.io/esptool-js/) and click **Connect**,
    choosing the console's USB port.
-2. Add the file and its offset from the table above (`z906-console-v3-full.bin` at `0x0`
+2. Add the file and its offset from the table above (`z906-console-v3.1-full.bin` at `0x0`
    for a first installation).
 3. Click **Program**, then reset or power-cycle the console.
 
@@ -238,7 +239,7 @@ Checksums are in `binaries/SHA256SUMS.txt`.
 
 ```
 pip install esptool
-esptool.py --chip esp32h2 --port COMx write_flash 0x0 z906-console-v3-full.bin
+esptool.py --chip esp32h2 --port COMx write_flash 0x0 z906-console-v3.1-full.bin
 ```
 
 Update only:
@@ -275,8 +276,14 @@ Factory reset (leave the Zigbee network): hold the button on GPIO9 for 5 seconds
 - **Corrupted status**: before checksum verification and serialized writes, a corrupted status
   was written back to the amplifier (rear level 170, invalid effect values).
 
+- **esp-zigbee-lib 2.0.5**: the timer of the automatic attribute reports is no longer started
+  after 2^31 ms of uptime (24.8 days), so Home Assistant would stop receiving state changes. The
+  firmware sends every state with explicit reports, which do not use that timer.
+
 ## Version history
 
+- **v3.1** — state reports: only changed values are sent, plus a full resend every 5 minutes and
+  after every reconnection; failed reports are logged and retried; uptime readable from ZHA.
 - **v3** — esp-zigbee-lib 2.0.5 (no ZBOSS), ESP-IDF 5.5.6, serialized amplifier writes with
   checksum check, rear/centre/subwoofer levels, 3D switch, state saved in NVS. Later updates
   (same version): join on any Zigbee channel; all remote keys (Power, Input, Effect, Level with

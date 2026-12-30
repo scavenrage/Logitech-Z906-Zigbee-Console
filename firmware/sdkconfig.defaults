@@ -48,6 +48,6 @@ CONFIG_ESP_BROWNOUT_DET_LVL_SEL_0=y
 CONFIG_ESP_BROWNOUT_DET_LVL=0
 
 #
-# esp-zigbee-lib 2.x: livello di compatibilità con l'API 1.x (come ESP32-H2-Custom-Zigbee 5.5-ZB2).
+# esp-zigbee-lib 2.x: livello di compatibilità con l'API 1.x.
 #
 CONFIG_ZB_SDK_1xx=y
